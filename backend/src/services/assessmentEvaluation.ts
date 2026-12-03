@@ -1,3 +1,4 @@
+import Question from "../models/Question";
 import { IStudentAssessmentAttempt } from "../models/StudentAssessmentAttempt";
 import { getCareerDnaSourceQuestion, parseCareerDnaCategory } from "./sourceAssessmentData";
 import { evaluateAQAnswers } from "./aqScoring.service";
@@ -423,7 +424,45 @@ function computeCareerDnaBreakdown(
   };
 }
 
-function evaluateCareerDna(attempt: IStudentAssessmentAttempt) {
+export function isCareerDnaEvaluationStale(evaluation: unknown): boolean {
+  if (!evaluation || typeof evaluation !== "object") {
+    return true;
+  }
+  const sections = (evaluation as { sections?: unknown }).sections;
+  if (!sections || typeof sections !== "object") {
+    return true;
+  }
+  return Object.keys(sections as Record<string, unknown>).length === 0;
+}
+
+function buildCareerDnaSourceQuestionForScoring(
+  parsed: { testType: string; partNumber: number },
+  question: IStudentAssessmentAttempt["questions"][number],
+  correctAnswerFromDb?: string,
+): CareerDnaSourceQuestion {
+  const fromFile = getCareerDnaSourceQuestion(parsed.testType, parsed.partNumber, question.questionNumber);
+  return {
+    testType: parsed.testType,
+    partNumber: parsed.partNumber,
+    partName: fromFile?.partName ?? question.categoryLabel,
+    questionNumber: question.questionNumber,
+    questionText: fromFile?.questionText ?? question.questionText,
+    correctAnswer: fromFile?.correctAnswer ?? correctAnswerFromDb ?? "",
+  };
+}
+
+async function evaluateCareerDna(attempt: IStudentAssessmentAttempt) {
+  const questionIds = attempt.questions.map((question) => question.questionId);
+  const bankRows = questionIds.length
+    ? await Question.find({ _id: { $in: questionIds } }).select({ correctAnswer: 1 }).lean()
+    : [];
+  const correctAnswerByQuestionId = new Map<string, string>();
+  for (const row of bankRows) {
+    if (row.correctAnswer) {
+      correctAnswerByQuestionId.set(String(row._id), row.correctAnswer);
+    }
+  }
+
   const sectionQuestions = new Map<string, CareerDnaSourceQuestion[]>();
   const sectionAnswers = new Map<string, Record<string, string>>();
 
@@ -431,8 +470,11 @@ function evaluateCareerDna(attempt: IStudentAssessmentAttempt) {
     const parsed = parseCareerDnaCategory(question.category);
     if (!parsed) continue;
 
-    const sourceQuestion = getCareerDnaSourceQuestion(parsed.testType, parsed.partNumber, question.questionNumber);
-    if (!sourceQuestion) continue;
+    const sourceQuestion = buildCareerDnaSourceQuestionForScoring(
+      parsed,
+      question,
+      correctAnswerByQuestionId.get(String(question.questionId)),
+    );
 
     if (!sectionQuestions.has(parsed.testType)) {
       sectionQuestions.set(parsed.testType, []);
@@ -455,10 +497,16 @@ function evaluateCareerDna(attempt: IStudentAssessmentAttempt) {
     totalScore += Number((breakdown as { totalScore?: number }).totalScore ?? 0);
   }
 
+  const personalitySection = sections.PERSONALITY as { personalityType?: string } | undefined;
+  const careerInterestSection = sections.CAREER_INTEREST as { dominantCode?: string } | undefined;
+  const learningStyleSection = sections.LEARNING_STYLE as { dominantCode?: string } | undefined;
+
   return {
     assessmentCode: attempt.assessmentCode,
     totalScore,
     sections,
+    personalityType: personalitySection?.personalityType,
+    dominantCode: careerInterestSection?.dominantCode ?? learningStyleSection?.dominantCode,
   };
 }
 
@@ -474,7 +522,7 @@ export async function evaluateAssessmentAttempt(attempt: IStudentAssessmentAttem
     case "METACOGNITION":
       return evaluateMetacognition(attempt);
     case "CAREER_DNA":
-      return evaluateCareerDna(attempt);
+      return await evaluateCareerDna(attempt);
     case "RESILIENCE_TEST":
     case "ADVERSITY_TEST":
       return evaluateAQAnswers(attempt);

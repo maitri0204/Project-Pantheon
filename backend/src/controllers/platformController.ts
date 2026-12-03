@@ -21,7 +21,7 @@ import User from "../models/User";
 import { buildAssessmentAdminDashboard } from "../services/assessmentAdminDashboard.service";
 import { buildAcademicCareerAdminOverview } from "../services/academicCareerAdminOverview.service";
 import { buildAdversityAdminOverview } from "../services/adversityAdminOverview.service";
-import { evaluateAssessmentAttempt } from "../services/assessmentEvaluation";
+import { evaluateAssessmentAttempt, isCareerDnaEvaluationStale } from "../services/assessmentEvaluation";
 import { buildCareerDnaQuestionSetForAttempt } from "../services/careerDnaQuestionSelection.service";
 import { aggregateStudentVisibleQuestionCounts } from "../services/assessmentStudentVisibleQuestionCount.service";
 import { getCareerDnaSourceQuestion, parseCareerDnaCategory } from "../services/sourceAssessmentData";
@@ -938,13 +938,31 @@ const findAdminCompletedAttempt = async (req: AuthRequest, res: Response) => {
   return { learner, attempt };
 };
 
+const refreshCareerDnaEvaluationIfStale = async (
+  attempt: InstanceType<typeof StudentAssessmentAttempt>,
+): Promise<Record<string, unknown>> => {
+  const stored = attempt.evaluation as Record<string, unknown> | undefined;
+  if (stored && !isCareerDnaEvaluationStale(stored)) {
+    return stored;
+  }
+
+  const fresh = (await evaluateAssessmentAttempt(attempt)) as Record<string, unknown>;
+  if (!isCareerDnaEvaluationStale(fresh)) {
+    await StudentAssessmentAttempt.updateOne({ _id: attempt._id }, { $set: { evaluation: fresh } });
+    attempt.evaluation = fresh;
+  }
+  return fresh;
+};
+
 const buildAttemptReportPayload = async (
   attempt: InstanceType<typeof StudentAssessmentAttempt>,
   studentId: string
 ) => {
   const canonicalCode = normalizeAssessmentCode(attempt.assessmentCode);
 
-  const evaluation = attempt.evaluation ?? await evaluateAssessmentAttempt(attempt);
+  const evaluation = canonicalCode === "CAREER_DNA"
+    ? await refreshCareerDnaEvaluationIfStale(attempt)
+    : ((attempt.evaluation ?? await evaluateAssessmentAttempt(attempt)) as Record<string, unknown>);
 
   const [student, organization, orgAdmin, organizationRegistration] = await Promise.all([
     User.findById(studentId).select({ firstName: 1, lastName: 1, grade: 1, institutionName: 1 }),
@@ -1055,9 +1073,11 @@ export const getStudentDetailsForAdmin = async (req: AuthRequest, res: Response)
       testsTaken: uniqueAssessmentCodes.size,
       totalAttempts: attempts.length,
     },
-    results: resultsDesc.map((attempt) => {
+    results: await Promise.all(resultsDesc.map(async (attempt) => {
       const canonicalCode = normalizeAssessmentCode(attempt.assessmentCode);
-      const evaluation = attempt.evaluation as Record<string, unknown> | undefined;
+      const evaluation = canonicalCode === "CAREER_DNA"
+        ? await refreshCareerDnaEvaluationIfStale(attempt)
+        : ((attempt.evaluation ?? undefined) as Record<string, unknown> | undefined);
       return {
         id: attempt._id,
         assessmentCode: canonicalCode,
@@ -1070,7 +1090,7 @@ export const getStudentDetailsForAdmin = async (req: AuthRequest, res: Response)
         allowsMultipleAttempts: allowsMultipleAttempts(canonicalCode),
         evaluation: pickAttemptHistoryEvaluation(evaluation),
       };
-    }),
+    })),
   });
 };
 
@@ -3957,7 +3977,7 @@ const buildCareerDnaReportDataForAttempt = async (
     throw new Error("Career DNA executive report is only available for Career DNA attempts");
   }
 
-  const evaluation = attempt.evaluation ?? await evaluateAssessmentAttempt(attempt);
+  const evaluation = await refreshCareerDnaEvaluationIfStale(attempt);
   const student = await User.findById(attempt.user).select({ firstName: 1, lastName: 1, email: 1 }).lean();
   const studentName = `${student?.firstName || ""} ${student?.lastName || ""}`.trim() || "Student";
 
